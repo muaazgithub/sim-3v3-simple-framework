@@ -23,10 +23,19 @@ from enum import Enum
 from booster_agent_framework import AgentBase
 
 from .framework.agent import SoccerAgentMixin
-from .framework.types import KICKING_TEAM_NONE, Context, GameState, SetPlay
+from .framework.types import Context, GameState, SetPlay
 from .param import *
 from .player import Player
-from .utils import angle_to, clamp, clamp_inside_field, dist, opponent_goal, own_goal
+from .utils import (
+    angle_to,
+    clamp,
+    clamp_inside_field,
+    dist,
+    opponent_goal,
+    own_goal,
+    own_goal_area_center,
+    push_clear_of_ball,
+)
 
 
 _log = logging.getLogger(__name__)
@@ -62,21 +71,22 @@ def get_phase(context: Context) -> Phase:
 
     # PLAYING: normal play or an active kickoff/set play.
     if state == GameState.PLAYING and not g.stopped:
-        # For a set play, kicking_team identifies the team taking it.
-        if g.set_play != SetPlay.NONE and g.kicking_team != KICKING_TEAM_NONE:
-            our_team = context.team_id
-            if g.kicking_team == our_team:
+        # For a set play, kicking_team identifies the team taking it. Until
+        # it is broadcast, read the ball as the OPPONENTS': touching their
+        # dead ball before they take it is a send-off plus a retake (R-06),
+        # and it was the cause of robots kicking during their throw-in.
+        if g.set_play != SetPlay.NONE:
+            if g.kicking_team == context.team_id:
                 return Phase.OUR_SET_PLAY
-            else:
-                return Phase.OPP_SET_PLAY
+            return Phase.OPP_SET_PLAY
 
         # During the kickoff countdown, kicking_team identifies the taker.
-        if g.secondary_time > 0 and g.kicking_team != KICKING_TEAM_NONE:
-            our_team = context.team_id
-            if g.kicking_team == our_team:
+        # Until it is broadcast, hold the defensive kickoff shape: charging a
+        # kickoff that is not ours scatters the team and concedes the middle.
+        if g.secondary_time > 0:
+            if g.kicking_team == context.team_id:
                 return Phase.OUR_KICKOFF
-            else:
-                return Phase.OPP_KICKOFF
+            return Phase.OPP_KICKOFF
 
         # Normal play.
         return Phase.NORMAL
@@ -262,15 +272,42 @@ def _ball_stationary(context: Context, store) -> bool:
     return dist(ball.x, ball.y, *prev) < BALL_STILL_EPS_M
 
 
-def _wait_slots(context: Context) -> list[tuple[float, float]]:
-    """Inactivity-safe waiting points behind the play.
+def _wait_slots(context: Context, ball) -> list[tuple[float, float]]:
+    """Inactivity-safe waiting points behind the ball.
 
-    Slots sit outside the center circle, in our half, and at least
-    ``INACTIVITY_CLEAR_M`` from the kickoff spot.
+    Slots sit on the ball-to-our-goal lane at and beyond the inactivity
+    radius, offset to either side of the lane so they never stack on the
+    taker's approach line, and are clamped inside the field and pushed clear
+    of the ball so waiting there cannot draw the inactivity penalty. The
+    ball-relative placement matters for throw-ins: fixed kickoff slots sat
+    within 3 m of a ball parked on a touchline. With the ball unknown the
+    slots fall back to fixed deep points in our half.
     """
-    r = context.field.circle_radius
-    slot_x = -max(r + 0.5, INACTIVITY_CLEAR_M)
-    return [(slot_x, 1.8), (slot_x - 0.9, -1.8)]
+    if ball is None:
+        return [(-3.2, 1.8), (-4.1, -1.8)]
+    gx, gy = own_goal(context)
+    dx, dy = gx - ball.x, gy - ball.y
+    d = math.hypot(dx, dy)
+    if d < 1e-6:
+        ux, uy = -1.0, 0.0
+    else:
+        ux, uy = dx / d, dy / d
+    near = (
+        ball.x + ux * INACTIVITY_CLEAR_M - uy * 0.8,
+        ball.y + uy * INACTIVITY_CLEAR_M + ux * 0.8,
+    )
+    far = (
+        ball.x + ux * (INACTIVITY_CLEAR_M + 0.9) + uy * 0.8,
+        ball.y + uy * (INACTIVITY_CLEAR_M + 0.9) - ux * 0.8,
+    )
+    return [
+        push_clear_of_ball(
+            context, clamp_inside_field(context, *near, margin=0.3), ball,
+        ),
+        push_clear_of_ball(
+            context, clamp_inside_field(context, *far, margin=0.3), ball,
+        ),
+    ]
 
 
 def _plan_support_roles(
@@ -285,10 +322,23 @@ def _plan_support_roles(
     guard = None
     if rest:
         gx, gy = own_goal(context)
-        guard = min(rest, key=lambda p: _player_dist_to_position(p, (gx, gy)))
-        rest = [p for p in rest if p is not guard]
+        home = own_goal_area_center(context)
+        ball = context.ball
+        ball_near_home = (
+            ball is not None
+            and dist(home[0], home[1], ball.x, ball.y) < INACTIVITY_CLEAR_M
+        )
+        if not ball_near_home:
+            # The keeper's post is clear of the (stationary) ball, so
+            # guarding there cannot trip the 3 m / 10 s inactivity rule.
+            guard = min(rest, key=lambda p: _player_dist_to_position(p, (gx, gy)))
+            rest = [p for p in rest if p is not guard]
+        # With the ball parked next to the keeper's post - a throw-in deep in
+        # our half, for example - everyone waits at the safe slots instead:
+        # the taker strikes within seconds and the keeper role resumes in
+        # normal play.
     pairs: list[tuple[Player, tuple[float, float]]] = []
-    available = _wait_slots(context)
+    available = _wait_slots(context, context.ball)
     for p in rest:
         if not available:
             break
@@ -420,43 +470,6 @@ def _act_opp_kickoff(context: Context, players: list[Player]) -> None:
         p.walk_to(target, avoid_ball=True, avoid_robots=True)
 
 
-def _push_clear_of_ball(
-    context: Context, point: tuple[float, float], ball,
-) -> tuple[float, float]:
-    """Push a point away from the ball until it clears the inactivity radius.
-
-    Clamping near a boundary can drag a stand-off point back next to the ball,
-    where standing still draws the inactivity penalty. The point is pushed
-    along its own ball-to-point direction on whichever side stays inside the
-    field; the farther of the two results wins.
-    """
-    bx, by = ball.x, ball.y
-    if dist(point[0], point[1], bx, by) >= INACTIVITY_CLEAR_M:
-        return point
-    ux, uy = point[0] - bx, point[1] - by
-    norm = math.hypot(ux, uy)
-    if norm >= 1e-6:
-        ux, uy = ux / norm, uy / norm
-    else:
-        ux, uy = 1.0, 0.0
-    half_l = context.field.length / 2.0 - 0.3
-    half_w = context.field.width / 2.0 - 0.3
-    options = []
-    for sign in (1.0, -1.0):
-        ox = clamp(bx + sign * ux * INACTIVITY_CLEAR_M, -half_l, half_l)
-        oy = clamp(by + sign * uy * INACTIVITY_CLEAR_M, -half_w, half_w)
-        options.append((dist(ox, oy, bx, by), ox, oy))
-    # Both pushed options reach the inactivity radius unless clamping cut one
-    # short. Round the capped distance so near-ties compare equal, then prefer
-    # the upfield option on x — a one-ULP distance difference must not flip
-    # the spot behind the ball.
-    _, x, y = max(
-        options,
-        key=lambda o: (round(min(o[0], INACTIVITY_CLEAR_M), 6), o[1]),
-    )
-    return (x, y)
-
-
 def _receiver_spots(context: Context, ball) -> list[tuple[float, float]]:
     """Deep and short receiving spots for an attacking restart.
 
@@ -479,8 +492,8 @@ def _receiver_spots(context: Context, ball) -> list[tuple[float, float]]:
         short = deep
     short = clamp_inside_field(context, *short, margin=0.3)
     return [
-        _push_clear_of_ball(context, deep, ball),
-        _push_clear_of_ball(context, short, ball),
+        push_clear_of_ball(context, deep, ball),
+        push_clear_of_ball(context, short, ball),
     ]
 
 
@@ -541,19 +554,27 @@ def _throw_in_clear(context: Context, taker: Player, store) -> None:
     """Take a defensive throw-in with power scaled by depth from halfway.
 
     Just inside our half the ball only needs to escape the press, so the touch
-    stays soft; deep in our half the throw must travel and ramps up to the
-    backfield clear power. The ball is aimed upfield and toward midfield so it
-    comes off the touchline into open grass instead of hugging the side line,
-    and a rolling ball is never struck twice.
+    stays soft; deep in our half it ramps up a little, capped at
+    ``THROW_IN_POWER_MAX`` - well under the backfield punt, because a goal
+    cannot be scored directly from a throw-in, so pace only gives possession
+    away or sends the ball out. The ball is aimed upfield and toward midfield
+    so it comes off the touchline into open grass instead of hugging the side
+    line, and a rolling ball is never struck twice.
     """
     ball = context.ball
     if ball is None:
         taker.stop()
         return
     ratio = clamp(max(0.0, -ball.x) / THROW_IN_RAMP_M, 0.0, 1.0)
-    power = THROW_IN_POWER_MIN + (KICK_POWER_BACKFIELD - THROW_IN_POWER_MIN) * ratio
-    inward = THROW_IN_INWARD_M * (1.0 if ball.y >= 0.0 else -1.0)
-    target = (ball.x + THROW_IN_AHEAD_M, ball.y + inward)
+    power = THROW_IN_POWER_MIN + (THROW_IN_POWER_MAX - THROW_IN_POWER_MIN) * ratio
+    # Bias the aim toward midfield. The sign matters: a POSITIVE offset here
+    # aims at y + 1.5 m, which is further outside the touchline, so every
+    # defensive throw-in left the field within a metre on both sides. The
+    # clamp keeps the aim point in-field even for a ball on the line.
+    inward = -THROW_IN_INWARD_M * (1.0 if ball.y >= 0.0 else -1.0)
+    target = clamp_inside_field(
+        context, ball.x + THROW_IN_AHEAD_M, ball.y + inward, margin=0.3,
+    )
     if taker.is_kicking and not _ball_stationary(context, store):
         # A strike is in flight; re-striking a rolling ball compounds it.
         taker.action = "throwin:striking"

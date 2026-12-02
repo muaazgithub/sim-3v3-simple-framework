@@ -20,8 +20,10 @@ KICK_POWER_MAX = 10.0
 
 # Kick power during normal play. Values near the 10.0 cap make robots fall in
 # simulation; if players start dropping after their own kicks, lower these.
-KICK_POWER_DEFAULT = 8.0
-KICK_POWER_BACKFIELD = 9.0
+# Player decision 2026-12-02: lowered from 8.0/9.0 so missed shots and deep
+# clearances stop sailing out of play, and near-cap fall risk drops.
+KICK_POWER_DEFAULT = 7.0
+KICK_POWER_BACKFIELD = 7.5
 
 # Soft first touch for restarts (kickoff, indirect free kick, attacking
 # throw-ins and corners): a full-power pass from the spot sails out of play.
@@ -36,9 +38,11 @@ ARRIVE_DIST = 0.15             # Target arrival threshold (m)
 OMNI_DIST = 1.0                # Use omnidirectional control below this distance
 TURN_THRESHOLD = 0.5           # Turn in place above this heading error (rad)
 MAX_LINEAR = 2.0               # Maximum commanded forward speed (m/s)
-MAX_ANGULAR = 2.0              # Maximum commanded angular speed (rad/s)
+# Faster pre-strike turns (upstream, play-tested 2026-11-24): bots kept
+# turning late before touching the ball and struck off-angle.
+MAX_ANGULAR = 2.4              # Maximum commanded angular speed (rad/s)
 LINEAR_GAIN = 1.5              # Translation proportional gain
-ANGULAR_GAIN = 2.0             # Rotation proportional gain
+ANGULAR_GAIN = 3.0             # Rotation proportional gain
 
 
 # ======================================================================
@@ -47,6 +51,17 @@ ANGULAR_GAIN = 2.0             # Rotation proportional gain
 
 KICK_ENTER_M = 2.0             # Enter kicking state below this ball distance
 KICK_EXIT_M = 2.5              # Leave kicking state above this ball distance
+# A strike only fires when the robot stands behind the ball on the ball->target
+# line, within this angle (upstream, play-tested). NOTE: 22.0 is WIDER than the
+# original 20.0 (player decision 2026-11-24) - it trades a little contact-angle
+# strictness for fewer wasted staging frames. Lower it only with match evidence
+# that shots still spray.
+STRIKE_ALIGN_DEG = 22.0
+# Opponent contest: if an opponent is within this distance of the ball, strike
+# alignment relaxes to STRIKE_CONTEST_ALIGN_DEG so our robot strikes/pokes the
+# ball rather than giving up possession while repositioning.
+STRIKE_CONTEST_OPP_DIST_M = 1.5
+STRIKE_CONTEST_ALIGN_DEG = 90.0
 CHASE_BEHIND_M = 0.35          # Distance behind the ball while chasing
 CHASE_FIELD_MARGIN_M = 0.3     # Chase targets are clamped this far inside the field
 
@@ -54,7 +69,22 @@ CHASE_FIELD_MARGIN_M = 0.3     # Chase targets are clamped this far inside the f
 # staged for a shot, so no approach can push it into our own goal.
 DEFENSE_DANGER_DEPTH_M = 3.5
 DEFENSE_CLEAR_RANGE_M = 6.0    # Clearance aims this far upfield of the ball
-DEFENSE_CLEAR_LATERAL_M = 2.0  # Clearance lateral bias toward the nearer flank
+DEFENSE_CLEAR_LATERAL_M = 2.0  # Clearance lateral bias toward the midfield side
+
+# Touchline safety: balls beyond this lateral distance bias shots/clearances
+# inward and clamp approach paths so the robot never pushes the ball out of
+# play. 1.5 matches STRIKE_CONTEST_OPP_DIST_M: a contested 90-degree poke can
+# fire with the ball anywhere the opponent can reach, so the inward aim must
+# cover that band too (1.5 <= |y| < 2.0 used to be unprotected and could slice
+# out).
+TOUCHLINE_MARGIN_M = 1.5
+TOUCHLINE_INWARD_M = 1.5
+
+# A clearance rolls this much farther than the distance to its aim point, so it
+# arrives with pace; the roll is capped at KICK_POWER_BACKFIELD. Our addition
+# (player request 2026-12-02): upstream keeps a fixed backfield blast for
+# clearances; a measured roll keeps deep clearances inside the field.
+CLEAR_ROLL_MARGIN = 1.25
 
 
 # ======================================================================
@@ -158,10 +188,13 @@ BALL_STILL_EPS_M = 0.05
 SET_PLAY_PASS_AHEAD_M = 2.0
 SET_PLAY_PASS_EDGE_MARGIN_M = 1.0
 
-# Defensive throw-in: the power ramps with depth in our half. Near the halfway
-# line the ball only needs to escape the press, so the touch stays soft; deep
-# in our half it must travel, ramping up to the backfield clear power.
-THROW_IN_POWER_MIN = 2.5
+# Defensive throw-in: the power ramps with depth in our half. A goal cannot be
+# scored directly from a throw-in, so pace only gives possession away or sends
+# the ball out: the ramp stays well under the backfield clear. (Upstream,
+# play-tested: 2.5/4.0 -> 2.0/3.2 after live matches showed the ball outrunning
+# our own receiver and leaving the field.)
+THROW_IN_POWER_MIN = 2.0
+THROW_IN_POWER_MAX = 3.2
 THROW_IN_RAMP_M = 3.5
 # Aim this far upfield and this far toward midfield, so the ball comes off the
 # touchline into open grass instead of hugging the side line.

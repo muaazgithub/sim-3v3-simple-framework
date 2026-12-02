@@ -250,7 +250,9 @@ class Player:
         self._backend.kick(direction_body, power_clamped, ball_x_body, ball_y_body)
 
     def plan_kick(
-        self, kick_target: tuple[float, float] | None = None,
+        self,
+        kick_target: tuple[float, float] | None = None,
+        power: float | None = None,
     ) -> tuple[float, float] | None:
         """Calculate kick direction and power.
 
@@ -258,9 +260,11 @@ class Player:
         defaults to the opponent's goal center. With the default target, a
         shot lane blocked below ``SHOT_MIN_CLEARANCE_M`` becomes a pass to
         the best open teammate instead of a hopeful strike into the blocker.
-        A ball deep in our end is cleared upfield instead of shot. Return
-        ``(kick_direction, kick_power)``, or None when the ball or context is
-        unavailable.
+        A ball deep in our end is cleared upfield instead of shot, and a ball
+        near a touchline is aimed upfield and inward so it cannot be pushed
+        or sliced out of play. ``power``, when given, overrides the planned
+        power. Return ``(kick_direction, kick_power)``, or None when the
+        ball or context is unavailable.
         """
         ctx = self.context
         ball = ctx.ball if ctx is not None else None
@@ -268,7 +272,27 @@ class Player:
             return None
 
         if kick_target is None and self._ball_in_danger():
-            return self._clear_plan(ball)
+            return self._clear_plan(ball, power)
+
+        if kick_target is None and abs(ball.y) >= TOUCHLINE_MARGIN_M:
+            # Near a touchline: clear upfield and inward instead of shooting.
+            # A shot from the wide channel slices out or crosses uselessly,
+            # and the inward aim keeps a contested poke from pushing the
+            # ball out of play.
+            lateral = -TOUCHLINE_INWARD_M * (1.0 if ball.y >= 0.0 else -1.0)
+            target = clamp_inside_field(
+                ctx,
+                ball.x + 4.0,
+                ball.y + lateral,
+                margin=CHASE_FIELD_MARGIN_M,
+            )
+            self._draw_kick_target(target)
+            return angle_to(ball.x, ball.y, *target), (
+                power if power is not None else (
+                    KICK_POWER_BACKFIELD if self._in_backfield()
+                    else KICK_POWER_DEFAULT
+                )
+            )
 
         if kick_target is None:
             kick_target, lane_clear = self._choose_shot_target()
@@ -287,6 +311,8 @@ class Player:
         # The marker shows where the shot crosses the goal line, not the
         # caller's (possibly deeper) target point.
         self._draw_kick_target(self._goal_target_for_direction(kick_direction))
+        if power is not None:
+            return kick_direction, power
         kick_power = (
             KICK_POWER_BACKFIELD if self._in_backfield()
             else KICK_POWER_DEFAULT
@@ -306,16 +332,35 @@ class Player:
             return False
         return ball.x < -ctx.field.length / 2.0 + DEFENSE_DANGER_DEPTH_M
 
-    def _clear_plan(self, ball) -> tuple[float, float]:
-        """Plan an upfield clearance biased toward the nearer open flank.
+    def _clear_plan(
+        self, ball, power: float | None = None,
+    ) -> tuple[float, float]:
+        """Plan an upfield clearance toward the middle of the field.
 
-        The aim point always lies ahead of the ball, so the kick direction can
-        never point back toward our own goal.
+        The aim point lies ahead of the ball but is biased AWAY from the
+        nearer touchline - biasing toward it carried the ball out of play
+        from our own area - and is clamped inside the field. The direction
+        therefore always has cos > 0, so it can never point back at our own
+        goal. Power rolls the ball to the aim point with pace instead of a
+        fixed near-cap blast that flies out of play, capped at
+        ``KICK_POWER_BACKFIELD`` (player request 2026-12-02).
         """
-        lateral = DEFENSE_CLEAR_LATERAL_M * (1.0 if ball.y >= 0.0 else -1.0)
-        target = (ball.x + DEFENSE_CLEAR_RANGE_M, ball.y + lateral)
+        ctx = self.context
+        lateral = -DEFENSE_CLEAR_LATERAL_M * (1.0 if ball.y >= 0.0 else -1.0)
+        target = clamp_inside_field(
+            ctx,
+            ball.x + DEFENSE_CLEAR_RANGE_M,
+            ball.y + lateral,
+            margin=CHASE_FIELD_MARGIN_M,
+        )
         self._draw_kick_target(target)
-        return angle_to(ball.x, ball.y, *target), KICK_POWER_BACKFIELD
+        if power is not None:
+            return angle_to(ball.x, ball.y, *target), power
+        measured = min(
+            roll_power(dist(ball.x, ball.y, *target), CLEAR_ROLL_MARGIN),
+            KICK_POWER_BACKFIELD,
+        )
+        return angle_to(ball.x, ball.y, *target), measured
 
     def _choose_shot_target(
         self,
@@ -771,14 +816,53 @@ class Player:
         ty = ay + vy * t
         return tx, ty, dist(pose.x, pose.y, tx, ty), raw_t
 
-    def attack(self, kick_target: tuple[float, float] | None = None) -> None:
+    def _is_ball_contested(self, ball) -> bool:
+        """Return whether an opponent is close enough to contest the ball."""
+        ctx = self.context
+        if ctx is None:
+            return False
+        for opp in ctx.opponents.values():
+            pose = opp.pose
+            if pose is not None and dist(
+                pose.x, pose.y, ball.x, ball.y,
+            ) <= STRIKE_CONTEST_OPP_DIST_M:
+                return True
+        return False
+
+    @staticmethod
+    def _strike_aligned(
+        pose: Pose2D, ball, direction: float,
+        tolerance_deg: float = STRIKE_ALIGN_DEG,
+    ) -> bool:
+        """Whether the robot stands behind the ball on the strike line.
+
+        ``direction`` is the field angle from the ball to the aim point. The
+        robot->ball direction must match it within ``tolerance_deg``: from
+        the far side, or from well off to one side, the ball leaves at an
+        angle instead of going straight at the target.
+        """
+        to_ball = math.atan2(ball.y - pose.y, ball.x - pose.x)
+        return abs(normalize_angle(to_ball - direction)) <= math.radians(
+            tolerance_deg
+        )
+
+    def attack(
+        self,
+        kick_target: tuple[float, float] | None = None,
+        power: float | None = None,
+    ) -> None:
         """Chase the ball and shoot toward ``kick_target`` or the opponent goal.
+
+        ``power``, when given, overrides the planned kick power.
 
         Kick hysteresis enters below ENTER and exits above EXIT, where EXIT is
         greater than ENTER, to prevent threshold oscillation. The chase avoids
         robots but not the ball. The chase target lies ``CHASE_BEHIND_M`` behind
         the ball on the ball-to-target line, naturally aligning the player for a
         shot on arrival, and the same target also sets the shot direction.
+        A strike only fires once the robot is actually behind the ball on that
+        line (``STRIKE_ALIGN_DEG``); danger-zone sweeps are exempt. When
+        contested by an opponent, alignment relaxes to win the 50-50 scramble.
         """
         ctx = self.context
         pose = self.pose
@@ -786,31 +870,77 @@ class Player:
         if ctx is None or ball is None or pose is None:
             self.stop()
             return
-        if kick_target is None:
-            kick_target = opponent_goal(ctx)
 
         d = dist(pose.x, pose.y, ball.x, ball.y)
-        self._kicking = d <= (KICK_EXIT_M if self._kicking else KICK_ENTER_M)
-        if self._kicking:
-            kick_plan = self.plan_kick(kick_target)
-            if kick_plan is None:
-                self.stop()
-                return
-            kick_direction, kick_power = kick_plan
-            self.kick(kick_direction, kick_power)
-        else:
-            self.release_kick()
-            if self._ball_in_danger():
-                # Stage upfield of the ball instead of between the ball and
-                # our goal line: any body contact then pushes the ball away
-                # from our goal, never into it.
-                chase = (ball.x + CHASE_BEHIND_M, ball.y)
-            else:
-                chase = _behind_ball(ball.x, ball.y, kick_target, CHASE_BEHIND_M)
-            self.walk_to(
-                clamp_inside_field(ctx, *chase, margin=CHASE_FIELD_MARGIN_M),
-                avoid_robots=True,
+        in_range = d <= (KICK_EXIT_M if self._kicking else KICK_ENTER_M)
+        kick_plan = self.plan_kick(kick_target, power) if in_range else None
+        # A ball inside 2.0 m is not enough: striking from beside or past it
+        # sends the ball off at an angle. Wait until the robot is behind the
+        # ball on the ball->target line. Danger-zone sweeps are exempt.
+        # If an opponent is challenging the ball, relax the alignment limit so
+        # our robot pokes/strikes rather than conceding possession while
+        # repositioning.
+        contested = self._is_ball_contested(ball)
+        align_limit = STRIKE_CONTEST_ALIGN_DEG if contested else STRIKE_ALIGN_DEG
+        to_ball = math.atan2(ball.y - pose.y, ball.x - pose.x)
+        angle_err = (
+            abs(normalize_angle(to_ball - kick_plan[0]))
+            if kick_plan is not None else math.pi
+        )
+        aligned = self._ball_in_danger() or (
+            kick_plan is not None and angle_err <= math.radians(align_limit)
+        )
+        if kick_plan is not None and aligned:
+            self._kicking = True
+            self.kick(*kick_plan)
+            return
+
+        self._kicking = False
+        self.release_kick()
+
+        # Determine the effective target for chase staging.
+        if kick_target is not None:
+            effective_target = kick_target
+        elif self._ball_in_danger():
+            effective_target = None
+        elif abs(ball.y) >= TOUCHLINE_MARGIN_M:
+            lateral = -TOUCHLINE_INWARD_M * (1.0 if ball.y >= 0.0 else -1.0)
+            effective_target = clamp_inside_field(
+                ctx, ball.x + 4.0, ball.y + lateral, margin=CHASE_FIELD_MARGIN_M,
             )
+        else:
+            effective_target = self._choose_shot_target()[0]
+
+        if self._ball_in_danger() or effective_target is None:
+            # Stage upfield of the ball instead of between the ball and
+            # our goal line: any body contact then pushes the ball away
+            # from our goal, never into it.
+            chase = (ball.x + CHASE_BEHIND_M, ball.y)
+        else:
+            chase = _behind_ball(ball.x, ball.y, effective_target, CHASE_BEHIND_M)
+            # Near the touchline with the robot on the in-field side, never
+            # let the chase point lie deeper toward the touchline than the
+            # ball: the robot would walk outward across the ball and push
+            # it out of play.
+            if abs(ball.y) >= TOUCHLINE_MARGIN_M and abs(pose.y) < abs(ball.y):
+                if ball.y > 0.0 and chase[1] > ball.y:
+                    chase = (chase[0], ball.y - 0.05)
+                elif ball.y < 0.0 and chase[1] < ball.y:
+                    chase = (chase[0], ball.y + 0.05)
+
+        # Arrive ALREADY facing the strike line: walk_to applies the face
+        # heading in its final stretch, removing the long turn-in-place the
+        # kick task would otherwise need before touching the ball. Danger-zone
+        # staging keeps no face, as before.
+        face = (
+            angle_to(ball.x, ball.y, *effective_target)
+            if effective_target is not None and not self._ball_in_danger()
+            else None
+        )
+        self.walk_to(
+            clamp_inside_field(ctx, *chase, margin=CHASE_FIELD_MARGIN_M),
+            face=face, avoid_robots=True,
+        )
 
     def guard(self) -> None:
         """Guard the goal: sweep balls at the mouth, meet shots on their line.

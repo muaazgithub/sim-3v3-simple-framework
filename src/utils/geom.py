@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 
 from ..framework.types import Context
-from ..param import GOAL_TARGET_DEPTH_M
+from ..param import GOAL_TARGET_DEPTH_M, INACTIVITY_CLEAR_M
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -59,3 +59,40 @@ def clamp_inside_field(
     half_l = ctx.field.length / 2.0 - margin
     half_w = ctx.field.width / 2.0 - margin
     return (clamp(x, -half_l, half_l), clamp(y, -half_w, half_w))
+
+
+def push_clear_of_ball(
+    ctx: Context, point: tuple[float, float], ball,
+    clear_dist: float = INACTIVITY_CLEAR_M,
+) -> tuple[float, float]:
+    """Push a point away from the ball until it clears ``clear_dist``.
+
+    Clamping near a boundary can drag a stand-off point back next to the
+    ball, where standing still draws the inactivity penalty. The point is
+    pushed along its own ball-to-point direction on whichever side stays
+    inside the field. Both pushed options normally reach the full distance;
+    when clamping cuts one short the rounded capped distance keeps near-ties
+    from flipping the spot to the opposite side, and the upfield option wins
+    the remaining tie.
+    """
+    bx, by = ball.x, ball.y
+    if dist(point[0], point[1], bx, by) >= clear_dist:
+        return point
+    ux, uy = point[0] - bx, point[1] - by
+    norm = math.hypot(ux, uy)
+    if norm >= 1e-6:
+        ux, uy = ux / norm, uy / norm
+    else:
+        ux, uy = 1.0, 0.0
+    half_l = ctx.field.length / 2.0 - 0.3
+    half_w = ctx.field.width / 2.0 - 0.3
+    options = []
+    for sign in (1.0, -1.0):
+        ox = clamp(bx + sign * ux * clear_dist, -half_l, half_l)
+        oy = clamp(by + sign * uy * clear_dist, -half_w, half_w)
+        options.append((dist(ox, oy, bx, by), ox, oy))
+    _, x, y = max(
+        options,
+        key=lambda o: (round(min(o[0], clear_dist), 6), o[1]),
+    )
+    return (x, y)
