@@ -24,6 +24,17 @@ from .framework.types import Context, Penalty, Pose2D
 from .framework import debugdraw
 
 from .param import *
+from . import param as _param
+
+# Defensive fallbacks for the newest tunables: a stale param.py in a
+# not-fully-synced working copy must not crash the strategy. getattr reads
+# the live param.py value whenever it exists, so tuning there still works.
+STRIKE_ALIGN_DEG = getattr(_param, "STRIKE_ALIGN_DEG", 22.0)
+STRIKE_CONTEST_OPP_DIST_M = getattr(_param, "STRIKE_CONTEST_OPP_DIST_M", 1.5)
+STRIKE_CONTEST_ALIGN_DEG = getattr(_param, "STRIKE_CONTEST_ALIGN_DEG", 90.0)
+TOUCHLINE_MARGIN_M = getattr(_param, "TOUCHLINE_MARGIN_M", 1.5)
+TOUCHLINE_INWARD_M = getattr(_param, "TOUCHLINE_INWARD_M", 1.5)
+CLEAR_ROLL_MARGIN = getattr(_param, "CLEAR_ROLL_MARGIN", 1.25)
 from .utils.geom import (
     angle_to,
     clamp,

@@ -25,6 +25,11 @@ from booster_agent_framework import AgentBase
 from .framework.agent import SoccerAgentMixin
 from .framework.types import Context, GameState, SetPlay
 from .param import *
+from . import param as _param
+
+# Defensive fallback for the newest throw-in tunable: a stale param.py in a
+# not-fully-synced working copy must not raise NameError mid-match.
+THROW_IN_POWER_MAX = getattr(_param, "THROW_IN_POWER_MAX", 3.2)
 from .player import Player
 from .utils import (
     angle_to,
