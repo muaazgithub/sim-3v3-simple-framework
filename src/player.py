@@ -272,7 +272,7 @@ class Player:
             return None
 
         if kick_target is None and self._ball_in_danger():
-            return self._clear_plan(ball, power)
+            return self._clear_plan(ctx, ball, power)
 
         if kick_target is None and abs(ball.y) >= TOUCHLINE_MARGIN_M:
             # Near a touchline: clear upfield and inward instead of shooting.
@@ -333,7 +333,7 @@ class Player:
         return ball.x < -ctx.field.length / 2.0 + DEFENSE_DANGER_DEPTH_M
 
     def _clear_plan(
-        self, ball, power: float | None = None,
+        self, ctx: Context, ball, power: float | None = None,
     ) -> tuple[float, float]:
         """Plan an upfield clearance toward the middle of the field.
 
@@ -345,7 +345,6 @@ class Player:
         fixed near-cap blast that flies out of play, capped at
         ``KICK_POWER_BACKFIELD`` (player request 2026-12-02).
         """
-        ctx = self.context
         lateral = -DEFENSE_CLEAR_LATERAL_M * (1.0 if ball.y >= 0.0 else -1.0)
         target = clamp_inside_field(
             ctx,
